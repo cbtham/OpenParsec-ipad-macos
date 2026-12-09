@@ -85,6 +85,20 @@ class GamepadController {
 		for mouse in GCMouse.mice() {
 			mice.insert(mouse)
 			mouse.mouseInput?.leftButton.pressedChangedHandler = {(_: GCControllerButtonInput, _: Float, pressed: Bool) in
+				// On a Mac the left button normally comes through the touch overlay (with its position).
+				// While the pointer is locked no touches arrive, so the button comes from here instead.
+				if runningOnMac {
+					guard ParsecBackgroundManager.shared.hasActiveConnection else { return }
+					if pressed && ParsecViewController.macPointerLocked && !ParsecViewController.macLeftDown {
+						ParsecViewController.macLeftDown = true
+						CParsec.sendMouseClickMessage(MOUSE_L, true)
+					} else if !pressed && ParsecViewController.macLeftDown {
+						// Always release, even if the overlay never saw the touch end.
+						ParsecViewController.macLeftDown = false
+						CParsec.sendMouseClickMessage(MOUSE_L, false)
+					}
+					return
+				}
 				guard ParsecBackgroundManager.shared.hasActiveConnection else { return }
 				CParsec.sendMouseClickMessage(MOUSE_L, pressed)
 				}
@@ -106,10 +120,13 @@ class GamepadController {
 				}
 			}
 			mouse.mouseInput?.mouseMovedHandler={(_: GCMouseInput, v: Float, v2: Float) in
+				// On a Mac the pointer position is tracked absolutely; deltas only when a game captures the mouse
+				if runningOnMac && !CParsec.mouseInfo.mousePositionRelative && !ParsecViewController.macPointerLocked { return }
 				CParsec.sendMouseDelta(Int32(v/1.25 * Float(SettingsHandler.mouseSensitivity)), Int32(-v2/1.25 * Float(SettingsHandler.mouseSensitivity)))
 				}
 			var accumulatedScrollX: Float = 0
 			mouse.mouseInput?.scroll.yAxis.valueChangedHandler = {(_: GCControllerAxisInput, value: Float) in
+				if runningOnMac { return }   // Mac: handled by the scroll gesture in ParsecViewController
 				accumulatedScrollX += SettingsHandler.reverseScrollDirection ? -value : value
 				let wheelX = Int32(accumulatedScrollX)
 				accumulatedScrollX -= Float(wheelX)
@@ -119,6 +136,7 @@ class GamepadController {
 			}
 			var accumulatedScrollY: Float = 0
 			mouse.mouseInput?.scroll.xAxis.valueChangedHandler = {(_: GCControllerAxisInput, value: Float) in
+				if runningOnMac { return }
 				accumulatedScrollY += SettingsHandler.reverseScrollDirection ? -value : value
 				let wheelY = Int32(accumulatedScrollY)
 				accumulatedScrollY -= Float(wheelY)

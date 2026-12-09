@@ -304,6 +304,11 @@ struct ParsecView: View {
 	@State var hint: String?
 	@State var showMenu: Bool = false
 	@State var menuRowsHeight: CGFloat = 0
+	// Draggable menu button: saved position (points from the top-left), live drag, and the area it can move in.
+	@AppStorage("overlayButtonX") var overlayButtonX: Double = 0
+	@AppStorage("overlayButtonY") var overlayButtonY: Double = 0
+	@State var overlayDrag: CGSize = .zero
+	@State var overlayArea: CGSize = .zero
 	@ScaledMetric var menuWidth: CGFloat = 230
 	@AppStorage("menuSwipeHintShown") var menuSwipeHintShown: Bool = false
 
@@ -438,22 +443,28 @@ struct ParsecView: View {
 				VStack {
 					if !hideOverlay {
 						HStack {
-							Button(action: {
-								if showMenu {
-									showMenu = false
-								} else {
-									showMenu = true
-									ParsecView.getHostUserData()
-								}
-							}) {
-								Image("IconTransparent")
-									.resizable()
-									.aspectRatio(contentMode: .fit)
-									.frame(width: 48, height: 48)
-									.background(Rectangle().fill(Color("BackgroundPrompt").opacity(showMenu ? 0.75 : 1)))
-									.cornerRadius(8)
-									.opacity(showMenu ? 1 : 0.25)
-							}
+							// Plain view instead of a Button: a click toggles the menu, a drag moves it.
+							// (A drag gesture layered on a Button can swallow its clicks.)
+							Image("IconTransparent")
+								.resizable()
+								.aspectRatio(contentMode: .fit)
+								.frame(width: 48, height: 48)
+								.background(Rectangle().fill(Color("BackgroundPrompt").opacity(showMenu ? 0.75 : 1)))
+								.cornerRadius(8)
+								.opacity(showMenu ? 1 : 0.25)
+								.contentShape(Rectangle())
+								.accessibilityAddTraits(.isButton)
+								.onTapGesture { toggleMenu() }
+								.gesture(
+									DragGesture(minimumDistance: 6, coordinateSpace: .global)
+										.onChanged { value in overlayDrag = value.translation }
+										.onEnded { value in
+											let p = clampedOverlayPosition(dragging: value.translation)
+											overlayButtonX = Double(p.x)
+											overlayButtonY = Double(p.y)
+											overlayDrag = .zero
+										}
+								)
 							.padding()
 							.edgesIgnoringSafeArea(.all)
 							Spacer()
@@ -485,6 +496,8 @@ struct ParsecView: View {
 					}
 					Spacer()
 				}
+				.padding(.leading, clampedOverlayPosition(dragging: overlayDrag).x)
+				.padding(.top, clampedOverlayPosition(dragging: overlayDrag).y)
 				.fixedSize(horizontal: showMenu && verticalSizeClass == .compact, vertical: false)
 				if showMenu && verticalSizeClass == .compact {
 					menuPanel
@@ -492,6 +505,11 @@ struct ParsecView: View {
 					Spacer()
 				}
 			}
+			.background(GeometryReader { proxy in
+				Color.clear
+					.onAppear { overlayArea = proxy.size }
+					.onChange(of: proxy.size) { overlayArea = $0 }
+			})
 			.zIndex(2)
 		}
 		.statusBarHidden(SettingsHandler.hideStatusBar)
@@ -852,6 +870,26 @@ struct ParsecView: View {
 		ParsecBackgroundManager.shared.reconnectStartTime = Date()
 	}
 
+	// Saved menu-button position plus any drag in progress, kept inside the window
+	// (the menu itself scrolls if the button sits low and there's little room below it).
+	func clampedOverlayPosition(dragging t: CGSize) -> CGPoint {
+		let buttonsHeight: CGFloat = hideKeyboardButton ? 80 : 140
+		let maxX = max(0, overlayArea.width - (showMenu ? menuWidth + 32 : 80))   // room for the open menu
+		let maxY = max(0, overlayArea.height - buttonsHeight)
+		let x = CGFloat(overlayButtonX) + t.width
+		let y = CGFloat(overlayButtonY) + t.height
+		return CGPoint(x: min(max(0, x), maxX), y: min(max(0, y), maxY))
+	}
+
+	func toggleMenu() {
+		if showMenu {
+			showMenu = false
+		} else {
+			showMenu = true
+			ParsecView.getHostUserData()
+		}
+	}
+
 	func disableOverlay() {
 		hideOverlay = true
 		hideKeyboardButton = true
@@ -862,7 +900,7 @@ struct ParsecView: View {
 
 	func offerHint(always: Bool = false) {
 		let menu = hideOverlay && (always || !menuSwipeHintShown)
-		let keyboard = hideKeyboardButton && (always || !keyboardHintShown)
+		let keyboard = !runningOnMac && hideKeyboardButton && (always || !keyboardHintShown)
 		guard menu || keyboard else { return }
 		if menu { menuSwipeHintShown = true }
 		if keyboard { keyboardHintShown = true }

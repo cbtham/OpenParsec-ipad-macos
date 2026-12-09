@@ -14,7 +14,7 @@ final class SettingsStore: ObservableObject {
 			"cursorMode": CursorMode.touchpad.rawValue,
 			"cursorMomentum": true,
 			"tapToDrag": false,
-			"cursorScale": 0.5,
+			"cursorScale": runningOnMac ? 0.75 : 0.5,   // the Mac pointer looked small at 0.5
 			"mouseSensitivity": 1.0,
 			"optionAsCommand": false,
 			"menuSwipeEdge": MenuSwipeEdge.off.rawValue,
@@ -24,7 +24,7 @@ final class SettingsStore: ObservableObject {
 			"reverseScrollDirection": false,
 			"scrollSensitivity": 1.5,
 			"preferredFramesPerSecond": 60,
-			"showKeyboardButton": true,
+			"showKeyboardButton": !runningOnMac,   // a Mac has a real keyboard
 			"alwaysShowStatus": false,
 			"showRenderStats": false,
 			"enablePiP": false,

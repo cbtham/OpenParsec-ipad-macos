@@ -69,6 +69,11 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	// Input-driven cursor + viewport state (manual touch handling via TouchOverlayView).
 	var touchOverlay: TouchOverlayView!
 	var cursorContentPos: CGPoint = .zero
+	static var macLeftDown = false      // Mac: left mouse button currently held on the host
+	static var macPointerLocked = false // Mac: system has locked the pointer to the window
+	var macScrollAccum: CGPoint = .zero   // Mac: fractional scroll-wheel remainder
+	let macTrackpadScrollBoost: Float = 1.2 // Mac: trackpad scroll speed relative to the mouse wheel
+	let macTrackpadGlide: Float = 0.35      // Mac: strength of the glide after a trackpad flick (0 = off)
 	var isDragging = false
 	var twoFingerResidual = false       // leftover finger after a 2-finger gesture; inert until full lift
 	var activeTouches: [UITouch] = []   // ordered; first two drive pinch / scroll
@@ -103,8 +108,10 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	var displayScale: CGFloat { max(1, view.window?.screen.nativeScale ?? view.traitCollection.displayScale) }
 
 	override var prefersPointerLocked: Bool {
-		return true
+		// On a Mac a locked pointer stops hover tracking, so lock only while a game captures the mouse.
+		return runningOnMac ? CParsec.mouseInfo.mousePositionRelative : true
 	}
+	private var lastRelativeForLock = false
 
 	var onPointerNotCaptured: (() -> Void)?
 	private var pointerHintShown = false
@@ -164,6 +171,10 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 
 	func updateImage() {
 		updateRenderScale()
+		if runningOnMac && CParsec.mouseInfo.mousePositionRelative != lastRelativeForLock {
+			lastRelativeForLock = CParsec.mouseInfo.mousePositionRelative
+			setNeedsUpdateOfPrefersPointerLocked()
+		}
         // Optimization: Snap current valus
         let currentMouseX = CParsec.mouseInfo.mouseX
         let currentMouseY = CParsec.mouseInfo.mouseY
@@ -322,6 +333,24 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		// Don't cancel the overlay's touch, so the click-hold button can be released on lift.
 		longPressGestureRecognizer.cancelsTouchesInView = false
 		view.addGestureRecognizer(longPressGestureRecognizer)
+
+		if runningOnMac {
+			// Mouse clicks arrive as touches; the overlay turns them into real button presses,
+			// so the iPad tap / long-press gestures would only add phantom clicks.
+			for gr in [singleFingerTapGestureRecognizer, twoFingerTapGestureRecognizer, threeFingerTapGestureRecognizer, longPressGestureRecognizer] {
+				gr.isEnabled = false
+			}
+			touchOverlay.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleMacHover(_:))))
+			// Mouse wheel (discrete) and trackpad (continuous) scrolling arrive as scroll-only pans
+			// (no touches involved). Separate recognizers so each gets its own scaling.
+			for mask in [UIScrollTypeMask.discrete, UIScrollTypeMask.continuous] {
+				let macScroll = UIPanGestureRecognizer(target: self, action: #selector(handleMacScroll(_:)))
+				macScroll.allowedScrollTypesMask = mask
+				macScroll.allowedTouchTypes = []
+				macScroll.cancelsTouchesInView = false
+				touchOverlay.addGestureRecognizer(macScroll)
+			}
+		}
 
 		menuEdgeSwipe = addMenuEdgeSwipe(.left)
 		menuEdgeSwipeRight = addMenuEdgeSwipe(.right)
@@ -837,6 +866,69 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 
 	func parsecTouchesCancelled() { flushAllTouches() }
 
+	// MARK: - Mac mouse (absolute positioning)
+	// The local pointer position is sent as the host cursor position, so both always line up.
+
+	private func macMovePointer(to overlayPoint: CGPoint) {
+		guard !CParsec.mouseInfo.mousePositionRelative else { return }   // game captured the mouse: deltas via GCMouse
+		let p = touchOverlay.convert(overlayPoint, to: contentView)
+		cursorContentPos = clampToContent(p)
+		CParsec.sendMousePosition(Int32(cursorContentPos.x), Int32(cursorContentPos.y))
+		positionCursorOverlay()
+	}
+
+	@objc func handleMacHover(_ gr: UIHoverGestureRecognizer) {
+		guard gr.state == .began || gr.state == .changed else { return }
+		macMovePointer(to: gr.location(in: touchOverlay))
+	}
+
+	@objc func handleMacScroll(_ gr: UIPanGestureRecognizer) {
+		let isTrackpad = gr.allowedScrollTypesMask == .continuous
+		let direction: Float = SettingsHandler.reverseScrollDirection ? -1.0 : 1.0
+		// Wheel units per point of scroll travel. The trackpad reports small, smooth deltas,
+		// so it needs a bigger factor than the mouse wheel to feel like native Mac scrolling.
+		let speed = scrollWheelSpeed * (isTrackpad ? macTrackpadScrollBoost : 1.0) * direction
+		switch gr.state {
+		case .began:
+			stopMomentum()
+			macScrollAccum = .zero
+		case .changed:
+			let t = gr.translation(in: touchOverlay)
+			gr.setTranslation(.zero, in: touchOverlay)
+			// Content moving down = wheel up (+y); content moving right = wheel left (-x).
+			macScrollAccum.x += CGFloat(-Float(t.x) * speed)
+			macScrollAccum.y += CGFloat(Float(t.y) * speed)
+			let wx = Int32(macScrollAccum.x), wy = Int32(macScrollAccum.y)
+			if wx != 0 || wy != 0 {
+				CParsec.sendWheelMsg(x: wx, y: wy)
+				macScrollAccum.x -= CGFloat(wx)
+				macScrollAccum.y -= CGFloat(wy)
+			}
+			if isTrackpad { lastScrollMoveTime = CACurrentMediaTime() }
+		case .ended:
+			// The gesture stops when the fingers lift, so add the usual flick glide for the trackpad.
+			if isTrackpad {
+				scrollVelocity = Float(gr.velocity(in: touchOverlay).y) * speed * macTrackpadGlide
+				accumulatedScrollY = 0
+				startScrollMomentum()
+			}
+		default:
+			break
+		}
+	}
+
+	func macMouseLeftButton(at point: CGPoint, phase: UITouch.Phase) {
+		macMovePointer(to: point)
+		switch phase {
+		case .began:
+			if !ParsecViewController.macLeftDown { ParsecViewController.macLeftDown = true; CParsec.sendMouseClickMessage(MOUSE_L, true) }
+		case .ended, .cancelled:
+			if ParsecViewController.macLeftDown { ParsecViewController.macLeftDown = false; CParsec.sendMouseClickMessage(MOUSE_L, false) }
+		default:
+			break
+		}
+	}
+
 	private func startCursor() {
 		isDragging = true
 		twoFingerResidual = false
@@ -1120,11 +1212,14 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 	}
 
 	@objc private func pointerLockMayChange() {
+		if runningOnMac {
+			ParsecViewController.macPointerLocked = view.window?.windowScene?.pointerLockState?.isLocked == true
+		}
 		DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.checkPointerLock() }
 	}
 
 	private func checkPointerLock() {
-		guard !pointerHintShown, UIDevice.current.userInterfaceIdiom == .pad, GCMouse.current != nil,
+		guard !runningOnMac, !pointerHintShown, UIDevice.current.userInterfaceIdiom == .pad, GCMouse.current != nil,
 			  let scene = view.window?.windowScene, scene.activationState == .foregroundActive,
 			  view.window?.rootViewController?.presentedViewController == nil,
 			  scene.pointerLockState?.isLocked != true else { return }
@@ -1620,10 +1715,19 @@ extension ParsecViewController: UIKeyInput, UITextInputTraits {
 
 }
 
+// True when this iPad build runs on an Apple Silicon Mac ("Designed for iPad"). There the mouse
+// can't be pointer-locked, so it drives the host cursor by absolute position instead of deltas.
+let runningOnMac: Bool = {
+	if #available(iOS 14.0, *) { return ProcessInfo.processInfo.isiOSAppOnMac }
+	return false
+}()
+
 protocol ParsecTouchInputDelegate: AnyObject {
 	// Called on every touch change with the authoritative set of currently-active touches.
 	func parsecTouchesUpdated(_ activeTouches: Set<UITouch>, moved: Bool)
 	func parsecTouchesCancelled()
+	// Mac only: a mouse button press / drag / release at a point in the overlay's coordinates.
+	func macMouseLeftButton(at point: CGPoint, phase: UITouch.Phase)
 }
 
 // A transparent overlay that owns every raw touch and forwards it to the controller. Sitting on
@@ -1643,10 +1747,16 @@ class TouchOverlayView: UIView {
 		}
 		inputDelegate?.parsecTouchesUpdated(active, moved: moved)
 	}
-	override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { forward(event, moved: false) }
-	override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { forward(event, moved: true) }
-	override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { forward(event, moved: false) }
-	override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { inputDelegate?.parsecTouchesCancelled() }
+	// On a Mac every "touch" is the mouse's left button, so skip the touch gesture logic.
+	private func forwardMac(_ touches: Set<UITouch>, _ phase: UITouch.Phase) -> Bool {
+		guard runningOnMac else { return false }
+		if let t = touches.first { inputDelegate?.macMouseLeftButton(at: t.location(in: self), phase: phase) }
+		return true
+	}
+	override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { if !forwardMac(touches, .began) { forward(event, moved: false) } }
+	override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { if !forwardMac(touches, .moved) { forward(event, moved: true) } }
+	override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { if !forwardMac(touches, .ended) { forward(event, moved: false) } }
+	override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { if !forwardMac(touches, .cancelled) { inputDelegate?.parsecTouchesCancelled() } }
 }
 
 final class AccessoryContainerView: UIView {
